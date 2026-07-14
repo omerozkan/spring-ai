@@ -63,7 +63,9 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 
 	private @Nullable McpStatelessServerHandler mcpHandler;
 
-	private McpTransportContextExtractor<ServerRequest> contextExtractor;
+	private final McpTransportContextExtractor<ServerRequest> contextExtractor;
+
+	private final McpErrorHandler errorHandler;
 
 	private volatile boolean isClosing = false;
 
@@ -74,15 +76,18 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 
 	private WebMvcStatelessServerTransport(McpJsonMapper jsonMapper, String mcpEndpoint,
 			McpTransportContextExtractor<ServerRequest> contextExtractor,
-			ServerTransportSecurityValidator securityValidator) {
+			ServerTransportSecurityValidator securityValidator, McpErrorHandler errorHandler) {
+
 		Assert.notNull(jsonMapper, "jsonMapper must not be null");
 		Assert.notNull(mcpEndpoint, "mcpEndpoint must not be null");
 		Assert.notNull(contextExtractor, "contextExtractor must not be null");
 		Assert.notNull(securityValidator, "Security validator must not be null");
+		Assert.notNull(errorHandler, "errorHandler must not be null");
 
 		this.jsonMapper = jsonMapper;
 		this.mcpEndpoint = mcpEndpoint;
 		this.contextExtractor = contextExtractor;
+		this.errorHandler = errorHandler;
 		this.securityValidator = securityValidator;
 		this.routerFunction = RouterFunctions.route()
 			.GET(this.mcpEndpoint, this::handleGet)
@@ -144,10 +149,12 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 
 		var handler = this.mcpHandler;
 		if (handler == null) {
+			logger.error("MCP handler not configured.");
+
+			var error = new McpErrorResponse(McpSchema.ErrorCodes.INTERNAL_ERROR, "Internal error");
 			return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR)
-				.body(McpError.builder(McpSchema.ErrorCodes.INTERNAL_ERROR)
-					.message("MCP handler not configured")
-					.build());
+				.contentType(MediaType.APPLICATION_JSON)
+				.body(error);
 		}
 
 		try {
@@ -162,14 +169,20 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 					String json = this.jsonMapper.writeValueAsString(jsonrpcResponse);
 					return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).body(json);
 				}
+				catch (McpError mcpError) {
+					logger.debug("MCP error thrown", mcpError);
+					var response = McpSchema.JSONRPCResponse.error(jsonrpcRequest.id(), mcpError.getJsonRpcError());
+					return ServerResponse.status(HttpStatus.OK).contentType(MediaType.APPLICATION_JSON).body(response);
+				}
 				catch (Exception e) {
 					if (logger.isErrorEnabled()) {
-						logger.error("Failed to handle request: " + e.getMessage());
+						logger.error("Failed to handle request", e);
 					}
+
+					var error = handleError(e, jsonrpcRequest, transportContext);
 					return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR)
-						.body(McpError.builder(McpSchema.ErrorCodes.INTERNAL_ERROR)
-							.message("Failed to handle request: " + e.getMessage())
-							.build());
+						.contentType(MediaType.APPLICATION_JSON)
+						.body(McpSchema.JSONRPCResponse.error(jsonrpcRequest.id(), error));
 				}
 			}
 			else if (message instanceof McpSchema.JSONRPCNotification jsonrpcNotification) {
@@ -180,37 +193,65 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 					return ServerResponse.accepted().build();
 				}
 				catch (Exception e) {
-					if (logger.isErrorEnabled()) {
-						logger.error("Failed to handle notification: " + e.getMessage());
-					}
+					logger.error("Failed to handle notification", e);
+
+					var error = handleError(e, jsonrpcNotification, transportContext);
 					return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR)
-						.body(McpError.builder(McpSchema.ErrorCodes.INTERNAL_ERROR)
-							.message("Failed to handle notification: " + e.getMessage())
-							.build());
+						.contentType(MediaType.APPLICATION_JSON)
+						.body(new McpErrorResponse(error));
 				}
 			}
 			else {
-				return ServerResponse.badRequest()
-					.body(McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
-						.message("The server accepts either requests or notifications")
-						.build());
+				var error = new McpErrorResponse(McpSchema.ErrorCodes.INVALID_REQUEST,
+						"The server accepts either requests or notifications");
+				return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON).body(error);
 			}
 		}
 		catch (IllegalArgumentException | IOException e) {
-			if (logger.isErrorEnabled()) {
-				logger.error("Failed to deserialize message: " + e.getMessage());
-			}
-			return ServerResponse.badRequest()
-				.body(McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST).message("Invalid message format").build());
+			logger.debug("Failed to deserialize message", e);
+
+			var error = new McpErrorResponse(McpSchema.ErrorCodes.INVALID_REQUEST, "Invalid message format");
+			return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON).body(error);
 		}
 		catch (Exception e) {
-			if (logger.isErrorEnabled()) {
-				logger.error("Unexpected error handling message: " + e.getMessage());
-			}
+			logger.error("Unexpected error handling message", e);
+
+			var error = new McpErrorResponse(McpSchema.ErrorCodes.INTERNAL_ERROR, "Internal error");
 			return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR)
-				.body(McpError.builder(McpSchema.ErrorCodes.INTERNAL_ERROR)
-					.message("Unexpected error: " + e.getMessage())
-					.build());
+				.contentType(MediaType.APPLICATION_JSON)
+				.body(error);
+		}
+	}
+
+	private McpSchema.JSONRPCResponse.JSONRPCError handleError(Throwable exception, McpSchema.JSONRPCRequest request,
+			McpTransportContext context) {
+		try {
+			var error = this.errorHandler.handleError(exception, request, context);
+			if (error == null) {
+				throw new IllegalStateException("MCP error handler returned null");
+			}
+			return error;
+		}
+		catch (Exception e) {
+			logger.error("MCP error handler failed", e);
+			return new McpSchema.JSONRPCResponse.JSONRPCError(McpSchema.ErrorCodes.INTERNAL_ERROR,
+					"Failed to handle request");
+		}
+	}
+
+	private McpSchema.JSONRPCResponse.JSONRPCError handleError(Throwable exception,
+			McpSchema.JSONRPCNotification notification, McpTransportContext context) {
+		try {
+			var error = this.errorHandler.handleError(exception, notification, context);
+			if (error == null) {
+				throw new IllegalStateException("MCP error handler returned null");
+			}
+			return error;
+		}
+		catch (Exception e) {
+			logger.error("MCP error handler failed", e);
+			return new McpSchema.JSONRPCResponse.JSONRPCError(McpSchema.ErrorCodes.INTERNAL_ERROR,
+					"Failed to handle notification");
 		}
 	}
 
@@ -235,6 +276,8 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 		private String mcpEndpoint = "/mcp";
 
 		private McpTransportContextExtractor<ServerRequest> contextExtractor = serverRequest -> McpTransportContext.EMPTY;
+
+		private McpErrorHandler errorHandler = new DefaultMcpErrorHandler();
 
 		private ServerTransportSecurityValidator securityValidator = ServerTransportSecurityValidator.NOOP;
 
@@ -296,6 +339,20 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 		}
 
 		/**
+		 * Sets the error handler used to map exceptions raised during MCP request
+		 * processing to JSON-RPC errors.
+		 * @param errorHandler the error handler to use; must not be {@code null}
+		 * @return this builder instance
+		 * @throws IllegalArgumentException if {@code errorHandler} is {@code null}
+		 * @since 2.0.1
+		 */
+		public Builder errorHandler(McpErrorHandler errorHandler) {
+			Assert.notNull(errorHandler, "errorHandler must not be null");
+			this.errorHandler = errorHandler;
+			return this;
+		}
+
+		/**
 		 * Builds a new instance of {@link WebMvcStatelessServerTransport} with the
 		 * configured settings.
 		 * @return A new WebMvcStatelessServerTransport instance
@@ -305,7 +362,7 @@ public final class WebMvcStatelessServerTransport implements McpStatelessServerT
 			Assert.notNull(this.mcpEndpoint, "Message endpoint must be set");
 			return new WebMvcStatelessServerTransport(
 					this.jsonMapper == null ? McpJsonDefaults.getMapper() : this.jsonMapper, this.mcpEndpoint,
-					this.contextExtractor, this.securityValidator);
+					this.contextExtractor, this.securityValidator, this.errorHandler);
 		}
 
 	}
